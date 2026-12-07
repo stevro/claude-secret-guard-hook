@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""envctl - inspect and change secrets in .env / parameters.yml WITHOUT revealing values.
+
+  envctl ls    [DIR]                         protected files under DIR (default .)
+  envctl keys  FILE                          key names + status (set / empty)
+  envctl has   FILE KEY [KEY...]             defined (non-empty) | defined (empty) | not defined
+  envctl set   FILE KEY VALUE                set a value (old value never printed)
+  envctl set   FILE KEY --generate [BYTES]   set a random hex secret (default 32 bytes)
+  envctl set   FILE KEY --stdin              read the value from stdin (e.g. piped from a vault CLI)
+  envctl set   FILE KEY --from-env VAR       copy the value of environment variable VAR
+  envctl copy  SRC KEY DST [DST_KEY]         copy a value between files without showing it
+  envctl unset FILE KEY                      remove a key
+
+YAML: KEY is a dotted path (parameters.database_password). A bare key is looked up
+under the top-level "parameters:" block automatically. Values are written as YAML
+strings; add --raw to write the value as a literal YAML scalar (e.g. 3306, true, null).
+
+There is deliberately no command to print or compare a value.
+"""
+import os
+import re
+import secrets
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from common import find_protected, is_yaml  # noqa: E402
+
+
+class UserError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- file io
+
+def read_lines(path):
+    if not os.path.isfile(path):
+        raise UserError(f"{path}: file not found")
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        return fh.read().splitlines(keepends=True)
+
+
+def write_lines(path, lines):
+    mode = os.stat(path).st_mode & 0o7777 if os.path.exists(path) else 0o600
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".envctl-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.writelines(lines)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def eol_of(lines):
+    for ln in lines:
+        if ln.endswith("\r\n"):
+            return "\r\n"
+        if ln.endswith("\n"):
+            return "\n"
+    return "\n"
+
+
+# ---------------------------------------------------------------- dotenv
+
+DOTENV_LINE = re.compile(r"^(\s*)(export\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=(.*)$", re.S)
+
+
+def dotenv_entries(lines):
+    """[(key, first_line, last_line, empty, prefix, comment)] - values are never returned."""
+    entries, i = [], 0
+    while i < len(lines):
+        raw = lines[i].rstrip("\r\n")
+        m = DOTENV_LINE.match(raw)
+        if not m:
+            i += 1
+            continue
+        indent, export, key, rest = m.groups()
+        rest = rest.lstrip()
+        start, comment = i, ""
+        if rest[:1] in ("'", '"'):
+            q = rest[0]
+            buf, j, content = rest[1:], i, None
+            while True:
+                k, esc = 0, False
+                while k < len(buf):
+                    c = buf[k]
+                    if q == '"' and c == "\\" and not esc:
+                        esc = True
+                    else:
+                        if c == q and not esc:
+                            content = buf[:k]
+                            tail = buf[k + 1:]
+                            cm = re.search(r"\s#.*$|^#.*$", tail)
+                            comment = cm.group(0) if cm and j == i else ""
+                            break
+                        esc = False
+                    k += 1
+                if content is not None or j + 1 >= len(lines):
+                    break
+                j += 1
+                buf = buf + "\n" + lines[j].rstrip("\r\n")
+            empty = (content or "") == ""
+            end = j
+        else:
+            cm = re.search(r"(^|\s)#.*$", rest)
+            if cm:
+                comment = cm.group(0)
+                rest = rest[:cm.start()]
+            empty = rest.strip() == ""
+            end = i
+        entries.append((key, start, end, empty, indent + (export or ""), comment))
+        i = end + 1
+    return entries
+
+
+def dotenv_quote(v):
+    if v == "":
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9_./:@%+,=-]+", v):
+        return v
+    if "'" not in v and "\n" not in v:
+        return f"'{v}'"
+    esc = v.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("\n", "\\n")
+    return f'"{esc}"'
+
+
+def dotenv_keys(path):
+    seen = {}
+    for key, _s, _e, empty, _p, _c in dotenv_entries(read_lines(path)):
+        seen[key] = empty  # last definition wins
+    return seen
+
+
+def dotenv_set(path, key, value):
+    lines = read_lines(path) if os.path.exists(path) else []
+    nl = eol_of(lines)
+    ents = [e for e in dotenv_entries(lines) if e[0] == key]
+    newval = dotenv_quote(value)
+    if ents:
+        _k, s, e, _empty, prefix, comment = ents[-1]
+        lines[s:e + 1] = [f"{prefix}{key}={newval}{comment}{nl}"]
+        note = f" (note: {key} is defined {len(ents)} times; updated the last one)" if len(ents) > 1 else ""
+        return lines, "updated" + note
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += nl
+    lines.append(f"{key}={newval}{nl}")
+    return lines, "added"
+
+
+def dotenv_unset(path, key):
+    lines = read_lines(path)
+    ents = [e for e in dotenv_entries(lines) if e[0] == key]
+    for _k, s, e, *_ in reversed(ents):
+        del lines[s:e + 1]
+    return lines, len(ents)
+
+
+def dotenv_get(path, key):
+    """Internal only (copy). Minimal unquoting; never printed."""
+    lines = read_lines(path)
+    ents = [e for e in dotenv_entries(lines) if e[0] == key]
+    if not ents:
+        raise UserError(f"{key}: not defined in {path}")
+    _k, s, e, *_ = ents[-1]
+    rest = DOTENV_LINE.match("".join(l.rstrip("\r\n") + "\n" for l in lines[s:e + 1]).rstrip("\n")).group(4).lstrip()
+    if rest[:1] == "'":
+        return rest[1:rest.index("'", 1)]
+    if rest[:1] == '"':
+        out, k, body = [], 1, rest
+        while k < len(body):
+            c = body[k]
+            if c == "\\" and k + 1 < len(body):
+                n = body[k + 1]
+                out.append({"n": "\n", "t": "\t", "r": "\r"}.get(n, n))
+                k += 2
+                continue
+            if c == '"':
+                break
+            out.append(c)
+            k += 1
+        return "".join(out)
+    return re.sub(r"(^|\s)#.*$", "", rest).strip()
+
+
+# ---------------------------------------------------------------- yaml
+
+def yaml_mod():
+    try:
+        import yaml
+        return yaml
+    except ImportError:
+        raise UserError("PyYAML is required for YAML files (pip install pyyaml)")
+
+
+def yaml_load(path):
+    yaml = yaml_mod()
+    text = "".join(read_lines(path))
+    try:
+        return yaml.safe_load(text) or {}
+    except yaml.YAMLError as e:
+        # Never echo the parser's snippet: it can contain a value.
+        mark = getattr(e, "problem_mark", None)
+        where = f" near line {mark.line + 1}" if mark else ""
+        raise UserError(f"{path}: invalid YAML{where}")
+
+
+def yaml_resolve(data, key):
+    parts = key.split(".")
+    if parts[0] not in data and isinstance(data.get("parameters"), dict):
+        parts = ["parameters"] + parts
+    return parts
+
+
+def yaml_flat(d, prefix=""):
+    for k, v in (d or {}).items():
+        p = f"{prefix}{k}"
+        if isinstance(v, dict) and v:
+            yield from yaml_flat(v, p + ".")
+        else:
+            yield p, v
+
+
+def yaml_status(v):
+    if v is None or v == "":
+        return "empty"
+    if isinstance(v, (dict, list)):
+        return "set (structure)"
+    return "set"
+
+
+def yaml_lookup(data, parts):
+    cur = data
+    for p in parts:
+        if not isinstance(cur, dict) or p not in cur:
+            return False, None
+        cur = cur[p]
+    return True, cur
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def _is_content(line):
+    s = line.strip()
+    return s and not s.startswith("#") and s not in ("---", "...")
+
+
+def _key_re(k):
+    return re.compile(r"^(\s*)(['\"]?)" + re.escape(k) + r"\2\s*:(\s|$)")
+
+
+def _block_end(lines, start, indent):
+    """Index after the last line belonging to the entry at lines[start]."""
+    j = start + 1
+    last = start
+    while j < len(lines):
+        if _is_content(lines[j]):
+            if _indent(lines[j]) <= indent:
+                break
+            last = j
+        j += 1
+    return last + 1
+
+
+def yaml_scalar(value, raw):
+    yaml = yaml_mod()
+    if raw:
+        try:
+            parsed = yaml.safe_load(value)
+        except yaml.YAMLError:
+            raise UserError("--raw value is not valid YAML")
+        if isinstance(parsed, (dict, list)):
+            raise UserError("--raw value must be a scalar")
+        return value.strip(), parsed
+    dumped = yaml.safe_dump(value, default_flow_style=True, allow_unicode=True, width=10**9)
+    dumped = re.sub(r"\n\.\.\.\n?$", "", dumped).strip()
+    return dumped, value
+
+
+def yaml_set(path, key, value, raw=False):
+    lines = read_lines(path)
+    nl = eol_of(lines)
+    data = yaml_load(path)
+    parts = yaml_resolve(data, key)
+    text, expected = yaml_scalar(value, raw)
+
+    lo, hi, parent_indent = 0, len(lines), -1
+    status = "updated"
+    for depth, part in enumerate(parts):
+        child_indent = None
+        for i in range(lo, hi):
+            if _is_content(lines[i]) and _indent(lines[i]) > parent_indent:
+                child_indent = _indent(lines[i])
+                break
+        found = None
+        if child_indent is not None:
+            rx = _key_re(part)
+            for i in range(lo, hi):
+                if _is_content(lines[i]) and _indent(lines[i]) == child_indent and rx.match(lines[i]):
+                    found = i
+        last = depth == len(parts) - 1
+        if found is None:
+            if not last:
+                raise UserError(f"{'.'.join(parts[:depth + 1])}: parent key not found in {path}")
+            ind = child_indent if child_indent is not None else parent_indent + 4
+            insert_at = hi
+            while insert_at > lo and not _is_content(lines[insert_at - 1]):
+                insert_at -= 1
+            if insert_at > 0 and not lines[insert_at - 1].endswith(("\n", "\r")):
+                lines[insert_at - 1] += nl
+            lines.insert(insert_at, f"{' ' * ind}{part}: {text}{nl}")
+            status = "added"
+            break
+        end = _block_end(lines, found, child_indent)
+        if last:
+            m = re.match(r"^(\s*['\"]?[^:]*?['\"]?\s*:)(.*)$", lines[found].rstrip("\r\n"))
+            head, rest = m.group(1), m.group(2).strip()
+            comment = ""
+            if rest and rest[0] not in "'\"|>" and " #" in rest:
+                comment = "  " + rest[rest.index(" #"):].strip()
+            lines[found:end] = [f"{head} {text}{comment}{nl}"]
+        else:
+            lo, hi, parent_indent = found + 1, end, child_indent
+
+    # Verify before writing.
+    yaml = yaml_mod()
+    try:
+        check = yaml.safe_load("".join(lines)) or {}
+    except yaml.YAMLError:
+        raise UserError("refusing to write: result would be invalid YAML")
+    ok, got = yaml_lookup(check, parts)
+    if not ok or got != expected:
+        raise UserError("refusing to write: value did not round-trip (try --raw or edit structure manually)")
+    return lines, status
+
+
+def yaml_unset(path, key):
+    lines = read_lines(path)
+    data = yaml_load(path)
+    parts = yaml_resolve(data, key)
+    if not yaml_lookup(data, parts)[0]:
+        return lines, 0
+    lo, hi, parent_indent = 0, len(lines), -1
+    for depth, part in enumerate(parts):
+        rx = _key_re(part)
+        child_indent = next(_indent(lines[i]) for i in range(lo, hi)
+                            if _is_content(lines[i]) and _indent(lines[i]) > parent_indent)
+        found = None
+        for i in range(lo, hi):
+            if _is_content(lines[i]) and _indent(lines[i]) == child_indent and rx.match(lines[i]):
+                found = i
+        if found is None:
+            return lines, 0
+        end = _block_end(lines, found, child_indent)
+        if depth == len(parts) - 1:
+            del lines[found:end]
+            return lines, 1
+        lo, hi, parent_indent = found + 1, end, child_indent
+    return lines, 0
+
+
+def yaml_get(path, key):
+    data = yaml_load(path)
+    ok, v = yaml_lookup(data, yaml_resolve(data, key))
+    if not ok:
+        raise UserError(f"{key}: not defined in {path}")
+    if isinstance(v, (dict, list)):
+        raise UserError(f"{key}: is a structure, not a scalar")
+    return "" if v is None else str(v)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_ls(args):
+    root = args[0] if args else "."
+    found = sorted(find_protected(root))
+    if not found:
+        print("no protected files found")
+    for p in found:
+        try:
+            n = len(list(yaml_flat(yaml_load(p))) if is_yaml(p) else dotenv_keys(p))
+            print(f"{os.path.relpath(p)}  ({n} keys)")
+        except UserError as e:
+            print(f"{os.path.relpath(p)}  ({e})")
+
+
+def cmd_keys(args):
+    if len(args) != 1:
+        raise UserError("usage: envctl keys FILE")
+    path = args[0]
+    if is_yaml(path):
+        items = [(k, yaml_status(v)) for k, v in yaml_flat(yaml_load(path))]
+    else:
+        items = [(k, "empty" if e else "set") for k, e in dotenv_keys(path).items()]
+    if not items:
+        print("(no keys)")
+    for k, s in items:
+        print(f"{k}  [{s}]")
+
+
+def cmd_has(args):
+    if len(args) < 2:
+        raise UserError("usage: envctl has FILE KEY [KEY...]")
+    path, keys = args[0], args[1:]
+    missing = 0
+    if is_yaml(path):
+        data = yaml_load(path)
+        for k in keys:
+            parts = yaml_resolve(data, k)
+            ok, v = yaml_lookup(data, parts)
+            name = ".".join(parts)
+            if not ok:
+                missing += 1
+                print(f"{name}: not defined")
+            else:
+                print(f"{name}: defined ({'empty' if yaml_status(v) == 'empty' else 'non-empty'})")
+    else:
+        known = dotenv_keys(path)
+        for k in keys:
+            if k not in known:
+                missing += 1
+                print(f"{k}: not defined")
+            else:
+                print(f"{k}: defined ({'empty' if known[k] else 'non-empty'})")
+    return 1 if missing else 0
+
+
+def take_value(rest):
+    """Parse VALUE | --generate [N] | --stdin | --from-env VAR, plus --raw."""
+    raw = "--raw" in rest
+    rest = [a for a in rest if a != "--raw"]
+    if not rest:
+        raise UserError("missing VALUE (or --generate / --stdin / --from-env VAR)")
+    if rest[0] == "--generate":
+        n = int(rest[1]) if len(rest) > 1 else 32
+        if not 8 <= n <= 256:
+            raise UserError("--generate BYTES must be between 8 and 256")
+        return secrets.token_hex(n), raw, f"generated {n}-byte secret"
+    if rest[0] == "--stdin":
+        v = sys.stdin.read()
+        if v.endswith("\n"):
+            v = v[:-1]
+        return v, raw, "value from stdin"
+    if rest[0] == "--from-env":
+        if len(rest) < 2 or rest[1] not in os.environ:
+            raise UserError("--from-env VAR: variable not set in this environment")
+        return os.environ[rest[1]], raw, f"value from ${rest[1]}"
+    if len(rest) != 1:
+        raise UserError("VALUE must be a single argument (quote it)")
+    return rest[0], raw, None
+
+
+def do_set(path, key, value, raw):
+    if is_yaml(path):
+        lines, status = yaml_set(path, key, value, raw)
+    else:
+        if raw:
+            raise UserError("--raw only applies to YAML files")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", key):
+            raise UserError(f"invalid key name: {key}")
+        if not os.path.exists(path) and not os.path.isdir(os.path.dirname(os.path.abspath(path))):
+            raise UserError(f"{path}: directory not found")
+        lines, status = dotenv_set(path, key, value)
+    write_lines(path, lines)
+    return status
+
+
+def cmd_set(args):
+    if len(args) < 3:
+        raise UserError("usage: envctl set FILE KEY VALUE|--generate [N]|--stdin|--from-env VAR [--raw]")
+    path, key = args[0], args[1]
+    value, raw, how = take_value(args[2:])
+    status = do_set(path, key, value, raw)
+    print(f"{key}: {status} in {path}" + (f" ({how})" if how else ""))
+
+
+def cmd_copy(args):
+    if len(args) not in (3, 4):
+        raise UserError("usage: envctl copy SRC KEY DST [DST_KEY]")
+    src, key, dst = args[0], args[1], args[2]
+    dkey = args[3] if len(args) == 4 else key
+    value = yaml_get(src, key) if is_yaml(src) else dotenv_get(src, key)
+    status = do_set(dst, dkey, value, False)
+    print(f"{dkey}: {status} in {dst} (copied from {src}:{key})")
+
+
+def cmd_unset(args):
+    if len(args) != 2:
+        raise UserError("usage: envctl unset FILE KEY")
+    path, key = args
+    lines, n = (yaml_unset if is_yaml(path) else dotenv_unset)(path, key)
+    if n:
+        write_lines(path, lines)
+        print(f"{key}: removed from {path}")
+    else:
+        print(f"{key}: not defined in {path} (nothing to do)")
+
+
+COMMANDS = {"ls": cmd_ls, "keys": cmd_keys, "has": cmd_has, "set": cmd_set,
+            "copy": cmd_copy, "unset": cmd_unset}
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help") or argv[1] not in COMMANDS:
+        print(__doc__.strip())
+        return 0 if len(argv) >= 2 and argv[1] in ("-h", "--help", "help") else 2
+    try:
+        return COMMANDS[argv[1]](argv[2:]) or 0
+    except UserError as e:
+        print(f"envctl: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # never print tracebacks: they can contain values
+        print(f"envctl: internal error ({type(e).__name__})", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
