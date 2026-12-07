@@ -1,7 +1,16 @@
 """Shared definitions for secret-guard (hook) and envctl (helper).
 
-Edit PROTECTED / ALLOWED to change which files are guarded.
-Patterns are matched against the file's basename with fnmatch.
+Edit PROTECTED / ALLOWED to change which files are guarded, or (preferred, survives updates)
+add patterns in a config file - see load_config():
+
+  ~/.config/secret-guard/config.json   (or $SECRET_GUARD_CONFIG)
+      {"protected": ["*.secret"], "protected_paths": ["*/keys/*"], "allowed": ["public.pem"]}
+  <project>/.secret-guard.json         found by walking up from the cwd; ADDITIVE ONLY
+      {"protected": [...], "protected_paths": [...]}   ("allowed" is ignored here: the agent
+                                                         can write project files)
+
+Name patterns are matched against the file's basename, path patterns against the absolute
+path (fnmatch).
 
 Policy: files committed to git never contain real secrets. A protected file that is
 tracked AND identical to HEAD is therefore readable; any local change (staged or not)
@@ -9,12 +18,14 @@ makes it protected again.
 """
 import fnmatch
 import functools
+import json
 import os
 import re
 import subprocess
 
-# Files whose values must never reach the agent.
-PROTECTED = [
+# --- STRICT: env / parameter files. In shell commands these are denied even when the file
+# does not exist on the host (it may exist inside a container, after a cd, ...).
+STRICT = [
     ".env",
     ".env.*",            # .env.local, .env.prod, .env.local.php (Symfony dump-env) ...
     "*.env",             # docker env_file style: prod.env, db.env
@@ -30,19 +41,51 @@ PROTECTED = [
     "*Kernel*Container.xml",
 ]
 
-# Templates without real values: always readable/editable.
+# --- Credential files. In shell commands these only count when the file actually exists
+# (locally) - so `openssl genrsa -out new.key` or `obj.key` in inline code are not blocked.
+CREDENTIAL_FILES = [
+    # private keys / keystores ("[!.]" so that jq paths like .data.key never match)
+    "[!.]*.pem", "[!.]*.key", "[!.]*.p12", "[!.]*.pfx", "[!.]*.jks", "[!.]*.keystore",
+    "[!.]*.keytab", "[!.]*.ppk", "[!.]*.p8",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk",
+    # JSON credentials
+    "credentials.json", "*[-_.]credentials.json", "*[-_.]credentials[-_.]*.json",
+    "client_secret*.json", "service-account*.json", "service_account*.json",
+    "*-firebase-adminsdk-*.json", "secrets.json", "*.secrets.json", "*[-_]key.json", "*[-_]keys.json",
+    "auth.json",         # Composer: github-oauth / http-basic tokens
+    # tool credential dotfiles
+    ".npmrc", ".yarnrc.yml", ".pypirc", ".netrc", "_netrc", ".pgpass", ".my.cnf", ".mylogin.cnf",
+    ".git-credentials", ".htpasswd", ".dockercfg", ".vault-token", ".boto", ".s3cfg",
+    "secrets.yml", "secrets.yaml",
+]
+PROTECTED = STRICT + CREDENTIAL_FILES
+
+# Templates / public halves without real values: always readable/editable.
 ALLOWED = [
     "*.dist",
     "*.example",
     "*.sample",
     "*.template",
     "*.tpl",
+    "*.pub",
 ]
 
 # Absolute path patterns (fnmatch on the full path).
 PROTECTED_PATHS = [
     "/proc/*/environ",
+    "*/.ssh/id_*",
+    "*/.aws/credentials",
+    "*/.kube/config",
+    "*/.docker/config.json",
+    "*/.config/gcloud/*credentials*",
+    "*/.config/gcloud/legacy_credentials/*",
+    "*/.config/gh/hosts.yml",
+    "*/.claude/.credentials.json",
 ]
+
+# Config files that change what is protected: the agent may not write them.
+USER_CONFIG = os.path.expanduser(os.environ.get("SECRET_GUARD_CONFIG") or "~/.config/secret-guard/config.json")
+PROJECT_CONFIG_NAME = ".secret-guard.json"
 
 # Names used to test whether a shell glob could expand to a protected file.
 CANONICAL_NAMES = [
@@ -58,28 +101,116 @@ SKIP_DIRS = {".git", "node_modules", "vendor", "var", "cache", ".idea",
              ".cache", "__pycache__", ".venv", "venv", "dist", "build"}
 
 
+# ------------------------------------------------------------------ config
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _strings(v):
+    return [s for s in v if isinstance(s, str) and s] if isinstance(v, list) else []
+
+
+def find_project_config(start):
+    d = os.path.abspath(os.path.expanduser(start or "."))
+    if os.path.isfile(d):
+        d = os.path.dirname(d)
+    while True:
+        p = os.path.join(d, PROJECT_CONFIG_NAME)
+        if os.path.isfile(p):
+            return p
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def load_config(cwd=None):
+    """Merge user config (may add + allow) and project config (may only add) into the lists."""
+    user = _read_json(USER_CONFIG)
+    PROTECTED.extend(_strings(user.get("protected")))
+    PROTECTED_PATHS.extend(_strings(user.get("protected_paths")))
+    ALLOWED.extend(_strings(user.get("allowed")))
+    proj = find_project_config(cwd) if cwd else None
+    if proj:
+        cfg = _read_json(proj)
+        PROTECTED.extend(_strings(cfg.get("protected")))
+        PROTECTED_PATHS.extend(_strings(cfg.get("protected_paths")))
+    is_protected.cache_clear()
+
+
+def is_config_file(path):
+    full = os.path.realpath(os.path.expanduser(path))
+    return full == os.path.realpath(USER_CONFIG) or os.path.basename(full) == PROJECT_CONFIG_NAME
+
+
+# ------------------------------------------------------------------ matching
+
+def _allowed(base):
+    return any(fnmatch.fnmatch(base, p) for p in ALLOWED)
+
+
+@functools.lru_cache(maxsize=1024)
 def is_protected(path: str) -> bool:
     """Matches a protected pattern (regardless of git state)."""
     if not path:
         return False
     path = os.path.expanduser(path)
     full = os.path.abspath(path)
-    for pat in PROTECTED_PATHS:
-        if fnmatch.fnmatch(full, pat):
-            return True
     base = os.path.basename(path.rstrip("/"))
-    if any(fnmatch.fnmatch(base, p) for p in ALLOWED):
+    if _allowed(base):
         return False
+    if any(fnmatch.fnmatch(full, pat) for pat in PROTECTED_PATHS):
+        return True
     return any(fnmatch.fnmatch(base, p) for p in PROTECTED)
+
+
+def is_strict(path: str) -> bool:
+    """Env/parameter-style file: denied in shell commands even if it doesn't exist locally."""
+    base = os.path.basename(os.path.expanduser(path).rstrip("/"))
+    return not _allowed(base) and (any(fnmatch.fnmatch(base, p) for p in STRICT)
+                                   or path.startswith("/proc/"))
 
 
 def _git(args, cwd):
     return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=3)
 
 
+# Recognizable credentials (subset of gitleaks rules). Used to refuse committed files that break
+# the "nothing secret in git" policy, and literal tokens on the command line.
+KNOWN_TOKENS = re.compile(
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"                      # AWS access key id
+    r"|\bgh[pousr]_[A-Za-z0-9]{30,}"                      # GitHub
+    r"|\bgithub_pat_[A-Za-z0-9_]{40,}"
+    r"|\bglpat-[A-Za-z0-9_-]{20,}"                        # GitLab
+    r"|\bxox[abposr]-[A-Za-z0-9-]{10,}"                   # Slack
+    r"|\bsk-ant-[A-Za-z0-9_-]{20,}"                       # Anthropic
+    r"|\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}"                 # OpenAI-style
+    r"|\b[sr]k_live_[0-9a-zA-Z]{20,}"                     # Stripe
+    r"|\bAIza[0-9A-Za-z_-]{35}"                           # Google API key
+    r"|\bnpm_[A-Za-z0-9]{36}"                             # npm
+    r"|\bSG\.[\w-]{22}\.[\w-]{43}"                        # SendGrid
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"  # JWT
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def file_has_secret(full: str, limit: int = 1 << 20) -> bool:
+    try:
+        with open(full, encoding="utf-8", errors="replace") as fh:
+            return bool(KNOWN_TOKENS.search(fh.read(limit)))
+    except OSError:
+        return True  # unreadable: assume the worst
+
+
 @functools.lru_cache(maxsize=256)
 def tracked_clean(path: str) -> bool:
-    """True if path is committed to git and has no staged/unstaged changes vs HEAD."""
+    """True if path is committed to git, has no staged/unstaged changes vs HEAD, and holds no
+    recognizable credential (a private key or token committed by mistake stays protected)."""
     full = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(full):
         return False
@@ -87,9 +218,37 @@ def tracked_clean(path: str) -> bool:
     try:
         if _git(["ls-files", "--error-unmatch", "--", name], d).returncode != 0:
             return False
-        return _git(["diff", "--quiet", "HEAD", "--", name], d).returncode == 0
+        if _git(["diff", "--quiet", "HEAD", "--", name], d).returncode != 0:
+            return False
     except Exception:
         return False
+    return not file_has_secret(full)
+
+
+DEPENDENCY_DIRS = {"vendor", "node_modules", "bin", ".venv", "venv", "site-packages", ".bin"}
+
+
+def trusted_code(path: str) -> bool:
+    """Code the agent didn't write: committed and unchanged, or generated by a package manager
+    (gitignored and under vendor/, node_modules/, bin/ ... - e.g. Symfony bin/console, vendor/bin/phpunit)."""
+    full = os.path.abspath(os.path.expanduser(path))
+    if tracked_clean(full):
+        return True
+    if not DEPENDENCY_DIRS.intersection(full.split(os.sep)[:-1]):
+        return False
+    try:
+        return _git(["check-ignore", "-q", "--", full], os.path.dirname(full)).returncode == 0
+    except Exception:
+        return False
+
+
+def committed_has_secret(rev_path: str, cwd: str) -> bool:
+    """`git show REV:path` content holds a recognizable credential."""
+    try:
+        out = _git(["show", rev_path], cwd).stdout
+    except Exception:
+        return True
+    return bool(KNOWN_TOKENS.search(out[: 1 << 20]))
 
 
 def is_secret(path: str) -> bool:
@@ -131,9 +290,11 @@ def find_protected(root: str, max_depth: int = 6, max_entries: int = 50000):
                 yield p
 
 
-# Regex finding protected file names inside free text (shell commands).
-# The name must start at a boundary so "os.environ" / "process.env" / ".venv" don't match.
-_B = r"(?:^|(?<=[\s/=:<>(|;&,@]))"
+# ------------------------------------------------------------------ names in free text
+
+# A name must start at a boundary so "os.environ" / "process.env" / ".venv" don't match.
+_BOUND = r"\s/=:<>(|;&,@'\""  # no backtick: `.env` in markdown prose (heredocs, sed on *.md) is not a file
+_B = rf"(?:^|(?<=[{_BOUND}]))"
 NAME_RE = re.compile(
     _B + r"(?:"
     r"\.env(?:\.[\w.-]+)?"
@@ -144,13 +305,37 @@ NAME_RE = re.compile(
     r"|\w*Kernel\w*Container\.(?:php|xml)"
     r")(?![\w.-])"
 )
+# Any file-name-like token (credential files and custom patterns are checked through it).
+CAND_RE = re.compile(_B + r"[\w.+~-]+(?![\w.+~-])")
+# Path-like tokens, for PROTECTED_PATHS (~/.aws/credentials, /home/x/.kube/config, .ssh/id_rsa).
+PATH_RE = re.compile(rf"(?:^|(?<=[\s=:<>(|;&,@'\"]))(?:~|\.{{0,2}}/|[\w.-]+/)[^\s;&|()<>'\"`]*")
 
 
-def mentioned_protected(text: str):
-    """Protected file names mentioned in text (allowlisted templates excluded)."""
+def path_protected(p: str, cwd: str = None) -> bool:
+    """A path (possibly relative) matches PROTECTED_PATHS."""
+    p = os.path.expanduser(p)
+    fulls = [os.path.join(cwd or os.getcwd(), p), "/" + p.lstrip("/")]
+    return not _allowed(os.path.basename(p.rstrip("/"))) and any(
+        fnmatch.fnmatch(os.path.normpath(f), pat) for f in fulls for pat in PROTECTED_PATHS)
+
+
+def mention_forms(text: str):
+    """Every file-name or path-like substring of text (used to resolve mentions to real files)."""
+    return [m.group(0) for rx in (CAND_RE, PATH_RE) for m in rx.finditer(text)]
+
+
+def mentioned_protected(text: str, cwd: str = None):
+    """Protected file names / paths mentioned in text (allowlisted templates excluded)."""
     out = []
     for m in NAME_RE.finditer(text):
+        if is_protected(m.group(0)):
+            out.append(m.group(0))
+    for m in CAND_RE.finditer(text):
         name = m.group(0)
-        if is_protected(name):
+        if name not in out and is_protected(name):
             out.append(name)
+    for m in PATH_RE.finditer(text):
+        p = m.group(0)
+        if p not in out and path_protected(p, cwd):
+            out.append(p)
     return out

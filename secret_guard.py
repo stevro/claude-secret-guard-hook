@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""secret-guard: PreToolUse hook that keeps .env / parameters.yml values away from the agent.
+"""secret-guard: PreToolUse hook that keeps .env / parameters.yml / key material away from the agent.
 
 Allows: checking/setting variables through `envctl` (never prints values).
-Denies: reading, grepping, editing or dumping protected files and environment dumps.
+Denies: reading, grepping, editing or dumping protected files and environment dumps;
+literal credentials on the command line; running unreviewed scripts that read secrets;
+MCP / other tools that are pointed at protected files.
 Exception: protected files committed to git and unchanged vs HEAD (committed files never
 hold real secrets by policy) - see common.tracked_clean.
 
@@ -14,6 +16,7 @@ debug:container --parameters, docker inspect ...). A determined adversary can ev
 string matching; use OS-level sandboxing / not having secrets on disk for that.
 """
 import fnmatch
+import glob as globmod
 import json
 import os
 import re
@@ -22,9 +25,9 @@ import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
-from common import (CANONICAL_NAMES, dirty_tracked_protected,  # noqa: E402
-                    find_protected, is_protected, is_secret, mentioned_protected,
-                    tracked_clean)
+from common import (CANONICAL_NAMES, KNOWN_TOKENS, committed_has_secret,  # noqa: E402
+                    dirty_tracked_protected, find_protected, is_config_file, is_protected, is_secret, is_strict,
+                    load_config, mention_forms, mentioned_protected, tracked_clean, trusted_code)
 
 HELP = ("Use `envctl` instead: envctl ls | keys FILE | has FILE KEY | "
         "set FILE KEY VALUE|--generate|--stdin|--from-env VAR | copy SRC KEY DST | unset FILE KEY. "
@@ -33,6 +36,10 @@ HELP = ("Use `envctl` instead: envctl ls | keys FILE | has FILE KEY | "
 GUARD_DIR = HERE
 USER_SETTINGS = os.path.expanduser("~/.claude/settings")
 DAH = "disable" "AllHooks"
+
+
+class Deny(Exception):
+    pass
 
 
 def deny(reason):
@@ -50,7 +57,11 @@ def allow():
 
 def is_guard_file(path):
     full = os.path.realpath(os.path.expanduser(path))
-    return full.startswith(GUARD_DIR + os.sep) or full.startswith(USER_SETTINGS)
+    return (full.startswith(GUARD_DIR + os.sep) or full.startswith(USER_SETTINGS)
+            or is_config_file(full))
+
+
+GUARD_MSG = "secret-guard files, its config and user settings are off-limits to the agent. Ask the user to change them."
 
 
 # ------------------------------------------------------------------ file tools
@@ -66,7 +77,7 @@ def check_file_tool(tool, ti, cwd):
         deny(f"{os.path.basename(path)} is a protected secrets file; you may not {verb} it directly. {HELP}")
     if tool != "Read":
         if is_guard_file(path):
-            deny("secret-guard files and user settings are off-limits to the agent. Ask the user to change them.")
+            deny(GUARD_MSG)
         if DAH in json.dumps(ti):
             deny("writing the hook kill-switch is not allowed. Ask the user.")
     allow()
@@ -84,6 +95,11 @@ def _expand_braces(g):
     return out
 
 
+# rg --type -> extensions a protected file of that type can have
+GREP_TYPES = {"yaml": (".yml", ".yaml"), "yml": (".yml", ".yaml"), "json": (".json",),
+              "php": ("Container.php", ".decrypt.private.php"), "xml": ("Container.xml",)}
+
+
 def check_grep(ti, cwd):
     path = ti.get("path") or cwd
     if not os.path.isabs(path):
@@ -93,11 +109,11 @@ def check_grep(ti, cwd):
     if not os.path.isdir(path):
         allow()
     gtype = (ti.get("type") or "").lower()
-    if gtype and gtype not in ("yaml", "yml"):
+    if gtype and gtype not in GREP_TYPES:
         allow()  # protected files never belong to other rg types
     candidates = list(find_protected(path))
     if gtype:
-        candidates = [c for c in candidates if c.endswith((".yml", ".yaml"))]
+        candidates = [c for c in candidates if c.endswith(GREP_TYPES[gtype])]
     glob = ti.get("glob")
     if glob:
         globs = [g for raw in glob.split(",") for g in _expand_braces(raw.strip())]
@@ -133,16 +149,91 @@ def check_grep(ti, cwd):
     allow()
 
 
-# ------------------------------------------------------------------ Bash
+# ------------------------------------------------------------------ literal secrets on the command line
 
 SECRETISH = r"\w*(?:PASS|PWD|SECRET|TOKEN|API_?KEY|PRIVATE|CREDENTIAL|DSN|DATABASE_URL|AUTH)\w*"
+# Variable names whose value is a credential (narrower than SECRETISH: no AUTHOR, no bare PWD).
+SECRET_VAR = re.compile(r"(?i)^(?!(?:OLD)?PWD$)\w*(?:PASSWORD|PASSWD|PASS|_PWD|SECRET|TOKEN|API_?KEY|"
+                        r"PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY|CREDENTIALS?|DSN|DATABASE_URL)\w*$")
+SECRET_FLAG = re.compile(r"(?i)^--?(?:password|passwd|pass|pwd|http-password|proxy-password|token|"
+                         r"access-token|auth-token|private-token|api-?key|secret|client-secret|secret-key)$")
+MYSQL_LIKE = {"mysql", "mysqldump", "mysqladmin", "mariadb", "mariadb-dump", "mysqlimport", "mysqlcheck"}
+HTTP_CLIENTS = {"curl", "wget", "http", "https", "httpie", "xh"}
+AUTH_HEADER = re.compile(r"(?i)^\s*(?:authorization|proxy-authorization|x-api-key|api-key|apikey|x-auth-token|"
+                         r"private-token|x-access-token|x-token)\s*:\s*(?:(?:bearer|basic|token|bot|key)\s+)?(\S+)")
+URL_CREDS = re.compile(r"\b[a-z][\w+.-]*://[^/\s:@]*:([^@\s/]+)@")
+# Values that are obviously not real secrets (local dev defaults, placeholders).
+DUMMY = {"", "root", "password", "secret", "changeme", "change_me", "changethis", "test", "testing", "dev",
+         "admin", "example", "pass", "null", "none", "nil", "foo", "bar", "app", "user", "symfony", "postgres",
+         "mysql", "guest", "redacted", "dummy", "placeholder", "x", "xxx"}
+PLACEHOLDER = re.compile(r"^(?:true|false|yes|no|on|off|enabled?|disabled?|\d{1,2}|<[^<>]*>|\{\{.*\}\}|\*+|x+|\.\.\.|(?:YOUR|MY)_[A-Z_]+|[A-Z_]*PLACEHOLDER[A-Z_]*)$", re.I)
+
+CLI_HELP = ("Literal credentials on the command line end up in the transcript, shell history and `ps`. "
+            "Keep them in a protected file and let the tool read it (envctl set FILE KEY --generate | --stdin | "
+            "--from-env VAR; mysql --defaults-extra-file; curl --netrc-file / -H @file), or ask the user to run "
+            "the command themselves with `! <command>`.")
+
+
+def literal(v):
+    """A value written out in the command (not $VAR / $(cmd) / a placeholder / a dev default)."""
+    v = (v or "").strip()
+    if v.startswith(("$", "`")) or "$(" in v:
+        return False
+    return v.lower() not in DUMMY and not PLACEHOLDER.match(v)
+
+
+def url_has_literal_password(v):
+    m = URL_CREDS.search(v or "")
+    return bool(m and literal(m.group(1)))
+
+
+def cli_secret(segs, raw):
+    """Reason string if the command carries a literal credential, else None. Never echoes the value."""
+    if KNOWN_TOKENS.search(raw):
+        return "the command contains what looks like a real token / private key"
+    if url_has_literal_password(raw):
+        return "the command contains a URL with an embedded password (scheme://user:PASSWORD@host)"
+    for seg in segs:
+        prog, idx = program_of(seg)
+        for k, t in enumerate(seg):
+            m = re.match(r"^(?:export\s+)?([A-Za-z_]\w*)=(.*)$", t, re.S)
+            if m and (k < idx or (k > 0 and seg[k - 1] in ("export", "env")) or prog in ("export", "env")) \
+                    and SECRET_VAR.match(m.group(1)):
+                val = m.group(2)
+                if ("://" in val and url_has_literal_password(val)) or ("://" not in val and literal(val)):
+                    return f"the command sets {m.group(1)} to a literal value"
+        args = seg[idx + 1:]
+        for k, a in enumerate(args):
+            flag, eq, val = a.partition("=")
+            if SECRET_FLAG.match(flag):
+                if not eq:
+                    val = args[k + 1] if k + 1 < len(args) and not args[k + 1].startswith("-") else ""
+                if literal(val):
+                    return f"`{flag}` is given a literal value"
+            if prog in MYSQL_LIKE and re.match(r"^-p.+", a) and literal(a[2:]):
+                return "mysql -p<password> passes the password on the command line"
+            if prog == "sshpass" and a == "-p" and k + 1 < len(args) and literal(args[k + 1]):
+                return "sshpass -p passes the password on the command line"
+            if prog in HTTP_CLIENTS:
+                nxt = args[k + 1] if k + 1 < len(args) else ""
+                if a in ("-u", "--user", "--proxy-user", "-U") and ":" in nxt and literal(nxt.split(":", 1)[1]):
+                    return f"{prog} {a} user:password passes the password on the command line"
+                hv = nxt if a in ("-H", "--header") else (a if prog not in ("curl", "wget") else "")
+                m = AUTH_HEADER.match(hv or "")
+                if m and literal(m.group(1)):
+                    return "an Authorization / API-key header has a literal value"
+        if prog == "envctl" and len(args) >= 4 and args[0] == "set" and not args[3].startswith("--") \
+                and SECRET_VAR.match(args[2].split(".")[-1].upper()) and literal(args[3]):
+            return f"envctl set {args[2]} with a literal value (use --generate, --stdin or --from-env)"
+    return None
+
+
+# ------------------------------------------------------------------ Bash
 
 BASH_RULES = [
     (r"/proc/[^\s/]+/environ", "process environment is protected"),
     (r"(?i)(?:\becho|\bprintf)\b[^|;&]*\$\{?(?!(?:OLD)?PWD\b)" + SECRETISH, "printing secret-looking variables is not allowed"),
     (r"(?:\bphp\s+(?:-\S+\s+)*-i\b|\bphpinfo\b)", "phpinfo prints environment variables"),
-    (r"\bgetenv\s*\(|\$_ENV\b|\$_SERVER\b|\bos\.environ\b|\bprocess\.env\b|\bSystem\.getenv\b|\bENV\[",
-     "reading environment variables in inline code is not allowed"),
     # docker / compose
     (r"\bdocker(?:\s+(?:container|image))?\s+inspect\b", "docker inspect shows container env (secrets from env_file)"),
     (r"\bdocker[-\s]compose\b[^;&|]*\bconfig\b", "compose config prints resolved env values"),
@@ -157,7 +248,12 @@ BASH_RULES = [
     # guard tampering
     (re.escape(DAH), "disabling hooks is not allowed"),
 ]
+# Reading the environment from code (inline -c/-r/-e code and scanned script files).
+ENV_READ = (r"\bgetenv\s*\(|\$_ENV\b|\$_SERVER\b|\bos\.environ\b|\bos\.getenv\b|\bprocess\.env\b|\bSystem\.getenv\b"
+            r"|\bENV\[|(?<![\w$])ENV\.(?:to_h|to_a|each|keys|inspect|fetch)\b|%ENV\b|\$ENV\{|\bDeno\.env\b|\bBun\.env\b|\bimport\.meta\.env\b|\bdotenv_values\s*\(")
+BASH_RULES.append((ENV_READ, "reading environment variables in inline code is not allowed"))
 BASH_RULES = [(re.compile(p), r) for p, r in BASH_RULES]
+ENV_READ_RE = re.compile(ENV_READ)
 
 NAME_ONLY = {"ls", "find", "stat", "du", "tree", "test", "[", "[[", "file", "realpath", "basename", "dirname",
              "rm", "rmdir", "touch", "mkdir", "chmod", "chown"}  # never print contents
@@ -167,8 +263,22 @@ SHELLS = {"sh", "bash", "zsh", "dash", "ash"}
 EXECERS = {"docker", "docker-compose", "podman", "kubectl", "ssh"}
 WRITE_HINTS = re.compile(
     r"(?:>|\bsed\s+-i|(?:^|[\s;&|(])(?:cp|mv|rm|ln|tee|chmod|chown|truncate|install|perl|jq|python\d?(?:\.\d+)?)(?=\s|$))")
+GUARD_PATHS = re.compile(r"hooks/secret-guard|\.claude/settings|\.config/secret-guard|\.secret-guard\.json")
 # When present, relative paths in the command may not refer to the host's cwd.
 NONLOCAL = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|docker|docker-compose|podman|kubectl|ssh|scp|rsync|sh|bash|zsh|xargs)(?=\s|$)|\bgit\s+-C\b")
+
+# Options whose argument is a credential file that the program USES without printing it.
+CRED_FLAGS = {"--cert", "--key", "-E", "--cacert", "--key-file", "--keyfile", "--kubeconfig", "--identity-file",
+              "--private-key", "--private-key-file", "--client-cert", "--client-key", "--tlscert", "--tlskey",
+              "--tlscacert", "--ssl-cert", "--ssl-key", "--ssl-ca", "-key", "-cert", "-CAfile",
+              "--netrc-file", "--defaults-extra-file", "--defaults-file", "--credential-file", "--credentials-file"}
+SSH_LIKE = {"ssh", "scp", "sftp", "ssh-copy-id", "autossh", "ssh-keygen"}
+
+# Interpreters whose script argument is scanned before it runs (unless it's committed & unchanged).
+INTERPRETER = re.compile(r"^(?:python[\d.]*|php[\d.]*|node(?:js)?|ruby|perl|bash|sh|zsh|dash|deno|bun|ts-node|tsx)$")
+INLINE_FLAGS = {"-c", "-m", "-r", "-e", "-p", "--eval", "--print", "-", "-i"}  # code given inline / stdin / REPL
+VALUE_FLAGS = {"-W", "-X", "-d", "-I", "--require", "-r", "--import", "--loader", "--env-file"}
+MAX_SCRIPT = 1 << 20
 
 
 def normalize(cmd):
@@ -245,11 +355,20 @@ def env_dump(seg, depth=0):
     return False
 
 
-def glob_hits_protected(token):
+def glob_hits_protected(token, cwd, local):
     if not re.search(r"[*?\[]", token):
         return False
     base = token.rstrip("/").split("/")[-1]
-    return any(fnmatch.fnmatch(n, base) for n in CANONICAL_NAMES)
+    if any(fnmatch.fnmatch(n, base) for n in CANONICAL_NAMES):
+        return True
+    # credential files / custom patterns: look at what the glob really expands to
+    if local and not re.search(r"[$`]", token):
+        try:
+            hits = globmod.glob(os.path.join(cwd, os.path.expanduser(normalize(token))))[:2000]
+        except (OSError, re.error):
+            return False
+        return any(is_secret(h) for h in hits if os.path.isfile(h))
+    return False
 
 
 def is_envctl_call(tokens, raw):
@@ -275,16 +394,30 @@ def is_stdin_pipe_to_envctl(segs, raw):
             and not re.search(r"[;&<>]", raw))
 
 
+def _strip_opt(w):
+    return w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
+
+
 def word_is_secret(word, prog, cwd, local):
-    """A token mentioning a protected name: is it a secret file (vs a clean committed one)?"""
+    """A token mentioning a protected name: is it a secret file (vs a clean committed one / not a file)?"""
     w = normalize(word).lstrip("<>")
     if prog == "git" and re.match(r"^[^:\s]+:[^\s]", w):
-        return False  # git show REV:path -> committed content (policy: no real secrets)
-    if not local or " " in w:
+        # git show REV:path -> committed content (policy: no real secrets) - unless it visibly holds one
+        return local and committed_has_secret(w, cwd)
+    names = mentioned_protected(w, cwd)
+    if any(is_strict(n) for n in names):
+        if not local or " " in w:
+            return True
+        return not tracked_clean(os.path.join(cwd, os.path.expanduser(_strip_opt(w))))
+    # credential files / custom patterns: only if such a file really exists here
+    if not local:
         return True
-    if w.startswith("-") and "=" in w:
-        w = w.split("=", 1)[1]
-    return not tracked_clean(os.path.join(cwd, os.path.expanduser(w)))
+    forms = [f for f in mention_forms(w) if f in names or is_protected(f) or os.path.basename(f) in names]
+    for f in forms + [_strip_opt(w)]:
+        full = os.path.join(cwd, os.path.expanduser(f))
+        if os.path.lexists(full) and is_protected(full) and not tracked_clean(full):
+            return True
+    return False
 
 
 CREATE_PROGS = {"cp", "install"}  # last argument is the destination
@@ -306,17 +439,93 @@ def creates_new_file(word, seg, k, prog, cwd, local):
     return not os.path.lexists(os.path.join(cwd, os.path.expanduser(w)))
 
 
-GIT_WORKTREE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:diff|grep|stash\s+show)\b")
-GIT_SAFE = re.compile(r"--(?:stat|name-only|name-status|shortstat|numstat|summary)\b")
+def credential_use(seg, k, prog):
+    """seg[k] is a credential file handed to a program that uses it without printing it
+    (ssh -i KEY, curl --cert C --key K, kubectl --kubeconfig F, ssh-add KEY, openssl x509 -in CERT)."""
+    t, prev = seg[k], seg[k - 1] if k > 0 else ""
+    if is_strict(_strip_opt(normalize(t))):
+        return False
+    if prev in CRED_FLAGS or (t.startswith("-") and t.split("=", 1)[0] in CRED_FLAGS and "=" in t):
+        return True
+    if prog in SSH_LIKE and prev in ("-i", "-f") and not (prog == "ssh-keygen" and "-e" in seg):
+        return True
+    if prog == "ssh-add" and not t.startswith("-"):
+        return True
+    # x509 / verify / crl only parse certificates; they never print a private key
+    if prog == "openssl" and len(seg) > 1 and seg[1] in ("x509", "verify", "crl") and prev == "-in":
+        return True
+    return False
 
 
-def check_bash(ti, cwd):
-    raw = ti.get("command", "") or ""
+def script_of(seg, idx):
+    """Script file run by this segment (python x.py, php -f x.php, ./x.sh), or None."""
+    prog = os.path.basename(seg[idx])
+    args = seg[idx + 1:]
+    if not INTERPRETER.match(prog):
+        return seg[idx] if "/" in seg[idx] else None
+    skip = False
+    for k, a in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if a[:1] in "<>" or re.match(r"^\d>", a):
+            skip = a in ("<", ">", ">>", "2>", "&>")  # redirect target follows
+            continue
+        if a == "-r" and not prog.startswith("php"):
+            skip = True  # node/ruby -r MODULE
+            continue
+        if a in INLINE_FLAGS:
+            return None
+        if a == "-f" and prog.startswith("php") and k + 1 < len(args):
+            return args[k + 1]
+        if a in VALUE_FLAGS:
+            skip = True
+            continue
+        if a.startswith("-") or (a == "run" and prog in ("deno", "bun")):
+            continue
+        return a
+    return None
+
+
+def script_violation(path, cwd, depth):
+    """Reason if an (untracked or locally modified) script would read secrets, else None."""
+    try:
+        if os.path.getsize(path) > MAX_SCRIPT:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            src = fh.read()
+    except OSError:
+        return None
+    name = os.path.basename(path)
+    if src.startswith("#!") and re.match(r"#!\S*(?:/env\s+)?(?:\S*/)?(?:ba|z|da)?sh\b", src) or name.endswith(".sh"):
+        r = bash_violation(src, os.path.dirname(path), depth + 1)
+        return f"script {name}: {r}" if r else None
+    if ENV_READ_RE.search(src):
+        return f"script {name} reads environment variables (which hold secrets from .env / env_file)"
+    names = mentioned_protected(src, cwd)
+    for n in names:
+        if is_strict(n):
+            return f"script {name} references the protected file {n}"
+    if names:  # credential files / custom patterns: only if the referenced file really exists
+        for f in mention_forms(src):
+            if f in names or os.path.basename(f) in names:
+                for d in (cwd, os.path.dirname(path)):
+                    full = os.path.join(d, os.path.expanduser(f))
+                    if os.path.lexists(full) and is_secret(full):
+                        return f"script {name} references the protected file {f}"
+    return None
+
+
+def bash_violation(raw, cwd, depth=0):
+    """Reason the shell command must be denied, or None."""
+    if depth > 2:
+        return None
+    raw = raw or ""
     cmd = normalize(raw)
 
     for rx, reason in BASH_RULES:
         if rx.search(cmd):
-            deny(f"{reason}. {HELP}")
+            return f"{reason}. {HELP}"
 
     try:
         tokens = tokenize(raw)
@@ -325,21 +534,26 @@ def check_bash(ti, cwd):
 
     if tokens is None:
         # Unparseable: be conservative
-        if mentioned_protected(cmd):
-            deny(f"command touches a protected secrets file. {HELP}")
-        allow()
+        if any(is_strict(n) for n in mentioned_protected(cmd, cwd)):
+            return f"command touches a protected secrets file. {HELP}"
+        if KNOWN_TOKENS.search(raw):
+            return f"the command contains what looks like a real token / private key. {CLI_HELP}"
+        return None
 
     segs = list(segments(tokens))
+    r = cli_secret(segs, raw)
+    if r:
+        return f"{r}. {CLI_HELP}"
     if is_envctl_call(tokens, raw) or is_stdin_pipe_to_envctl(segs, raw):
-        allow()
+        return None
     # guard tampering via shell
-    if ("hooks/secret-guard" in cmd or ".claude/settings" in cmd) and WRITE_HINTS.search(cmd):
-        deny("secret-guard files and user settings are off-limits to the agent. Ask the user to change them.")
+    if GUARD_PATHS.search(cmd) and WRITE_HINTS.search(cmd):
+        return GUARD_MSG
 
     local = not NONLOCAL.search(cmd)
     for seg in segs:
         if env_dump(seg):
-            deny(f"this prints environment variables (which hold secrets from .env / env_file). {HELP}")
+            return f"this prints environment variables (which hold secrets from .env / env_file). {HELP}"
         prog, idx = program_of(seg)
         has_redirect_in = any(t.startswith("<") for t in seg)
         name_only = prog in NAME_ONLY and not has_redirect_in and not (
@@ -349,32 +563,101 @@ def check_bash(ti, cwd):
         redirect_targets = [seg[k + 1] for k, t in enumerate(seg[:-1]) if t.startswith(">") and t != ">&"]
         if name_only and not any(is_secret(os.path.join(cwd, t)) for t in redirect_targets):
             continue
-        new_targets = {k for k, t in enumerate(seg) if mentioned_protected(normalize(t))
-                       and creates_new_file(t, seg, k, prog, cwd, local)}
-        words = [t for k, t in enumerate(seg) if k not in new_targets and t in words]
-        secret_words = [w for w in words if mentioned_protected(normalize(w)) and word_is_secret(w, prog, cwd, local)]
+        skip = {k for k, t in enumerate(seg) if mentioned_protected(normalize(t), cwd)
+                and (creates_new_file(t, seg, k, prog, cwd, local) or credential_use(seg, k, prog))}
+        words = [t for k, t in enumerate(seg) if k not in skip and t in words]
+        secret_words = [w for w in words if mentioned_protected(normalize(w), cwd)
+                        and word_is_secret(w, prog, cwd, local)]
         if secret_words:
-            names = sorted({n for w in secret_words for n in mentioned_protected(normalize(w))})
-            deny(f"command touches protected secrets file(s): {', '.join(names)}. {HELP}")
-        globbed = [t for t in words if glob_hits_protected(t)]
+            names = sorted({n for w in secret_words for n in mentioned_protected(normalize(w), cwd)})
+            return f"command touches protected secrets file(s): {', '.join(names)}. {HELP}"
+        globbed = [t for t in words if glob_hits_protected(t, cwd, local)]
         if globbed:
-            deny(f"the glob {globbed[0]!r} could expand to a protected secrets file (e.g. .env, parameters.yml). "
-                 f"Use a narrower pattern or exclude them. {HELP}")
+            return (f"the glob {globbed[0]!r} could expand to a protected secrets file (e.g. .env, parameters.yml, "
+                    f"a private key). Use a narrower pattern or exclude them. {HELP}")
         if prog in ("grep", "egrep", "fgrep") and any(re.match(r"^-[a-zA-Z]*[rR]", t) or t in ("--recursive", "--dereference-recursive") for t in seg):
             if not any(t.startswith("--exclude") for t in seg):
-                deny("recursive grep would include .env / parameters.yml. Use the Grep tool, or add "
-                     "--exclude='.env*' --exclude='parameters*.yml'.")
+                return ("recursive grep would include .env / parameters.yml. Use the Grep tool, or add "
+                        "--exclude='.env*' --exclude='parameters*.yml'.")
         if prog in ("rg", "ag", "ack") and any(t in ("--hidden", "-uu", "-uuu", "--no-ignore", "-u", "-.") for t in seg):
-            deny("this search includes hidden/ignored files such as .env. Use the Grep tool.")
+            return "this search includes hidden/ignored files such as .env. Use the Grep tool."
+        # scripts written by the agent: scan them before they run
+        if idx < len(seg):
+            script = script_of(seg, idx)
+            if not script and has_redirect_in and INTERPRETER.match(prog):
+                k = next(k for k, t in enumerate(seg) if t.startswith("<"))
+                script = seg[k + 1] if seg[k] == "<" and k + 1 < len(seg) else None
+            if script:  # scanned even for "non-local" commands (bash x.sh): scanning only adds denials
+                path = os.path.join(cwd, os.path.expanduser(script))
+                direct = not INTERPRETER.match(prog)  # ./x.sh - must really be an executable file
+                if os.path.isfile(path) and (not direct or os.access(path, os.X_OK)) and not trusted_code(path):
+                    r = script_violation(path, cwd, depth)
+                    if r:
+                        return (f"{r}. Unreviewed scripts may not read secrets; use envctl, or ask the user to "
+                                f"review and run it (`! {prog} {script}`).")
 
     # git diff / git grep / stash show read the WORKING TREE: only a problem when a committed
     # protected file has local changes. git show / log -p only show committed content.
     if GIT_WORKTREE.search(cmd) and not GIT_SAFE.search(cmd):
         dirty = dirty_tracked_protected(cwd)
         if dirty and not re.search(r":(?:!|\^|\(exclude[^)]*\))", raw):
-            deny(f"committed secrets file(s) with local changes: {', '.join(dirty[:5])}; this output could "
-                 "reveal them. Append exclusions, e.g.: -- . ':!**/.env*' ':!**/parameters*.yml' "
-                 "(or use --stat / --name-only).")
+            return (f"committed secrets file(s) with local changes: {', '.join(dirty[:5])}; this output could "
+                    "reveal them. Append exclusions, e.g.: -- . ':!**/.env*' ':!**/parameters*.yml' "
+                    "(or use --stat / --name-only).")
+    return None
+
+
+GIT_WORKTREE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:diff|grep|stash\s+show)\b")
+GIT_SAFE = re.compile(r"--(?:stat|name-only|name-status|shortstat|numstat|summary)\b")
+
+
+def check_bash(ti, cwd):
+    r = bash_violation(ti.get("command", ""), cwd)
+    if r:
+        deny(r)
+    allow()
+
+
+# ------------------------------------------------------------------ MCP and other tools
+
+# Fields that hold code / a shell command in MCP tools (shell, code runners, docker, ssh ...).
+CODE_KEYS = {"command", "cmd", "commands", "script", "code", "shell", "bash", "source", "snippet"}
+READ_ONLY_TOOL = re.compile(r"(?i)(?:^|_)(?:read|get|list|search|find|query|describe|view|show|stat)(?:_|$)")
+
+
+def _strings(v, key=""):
+    if isinstance(v, str):
+        yield key, v
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            yield from _strings(x, str(k).lower())
+    elif isinstance(v, list):
+        for x in v:
+            yield from _strings(x, key)
+
+
+def check_generic(tool, ti, cwd):
+    """MCP servers and any other tool: path arguments may not point at secrets, code arguments
+    go through the same rules as Bash, and the guard itself may not be written."""
+    writes = not READ_ONLY_TOOL.search(tool.split("__")[-1])
+    for key, s in _strings(ti):
+        if key in CODE_KEYS and s.strip():
+            r = bash_violation(s, cwd)
+            if r:
+                deny(f"{tool}: {r}")
+            continue
+        if len(s) > 4096 or not s.strip() or re.search(r"\s", s.strip()):
+            continue  # free text (prompts, descriptions): not a path
+        p = s.strip()
+        if p.startswith("file://"):
+            p = p[7:]
+        full = os.path.join(cwd, os.path.expanduser(p))
+        if is_protected(full) and (os.path.lexists(full) or is_strict(full)) and not tracked_clean(full):
+            deny(f"{tool} would access the protected secrets file {os.path.basename(full)}. {HELP}")
+        if writes and is_guard_file(full):
+            deny(f"{tool}: {GUARD_MSG}")
+    if writes and DAH in json.dumps(ti):
+        deny("writing the hook kill-switch is not allowed. Ask the user.")
     allow()
 
 
@@ -387,18 +670,23 @@ def main():
         tool = data.get("tool_name", "")
         ti = data.get("tool_input", {}) or {}
         cwd = data.get("cwd") or os.getcwd()
+        load_config(cwd)
         if tool == "Bash":
             check_bash(ti, cwd)
         elif tool in ("Read", "Edit", "MultiEdit", "Write", "NotebookEdit"):
             check_file_tool(tool, ti, cwd)
         elif tool == "Grep":
             check_grep(ti, cwd)
+        elif tool in ("Glob", "TodoWrite", "Agent", "Task"):
+            allow()  # names only / free text
+        else:
+            check_generic(tool, ti, cwd)
         allow()
     except SystemExit:
         raise
     except Exception as e:
         # Fail closed only when the call looks secret-related; otherwise don't brick the session.
-        if re.search(r"\.env|parameters|environ|secret", raw_in, re.I):
+        if re.search(r"\.env|parameters|environ|secret|\.pem|\.key\b|credentials|id_rsa|id_ed25519", raw_in, re.I):
             deny(f"internal error ({type(e).__name__}); refusing a secret-related call to be safe.")
         allow()
 
