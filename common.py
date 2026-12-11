@@ -178,7 +178,9 @@ def is_strict(path: str) -> bool:
 
 
 def _git(args, cwd):
-    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=3)
+    # core.fsmonitor=false: the hook runs git in directories the agent names; a repo's own config must
+    # not make that run a program (fsmonitor hooks run on index refresh)
+    return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", cwd, *args], capture_output=True, text=True, timeout=3)
 
 
 # Recognizable credentials (subset of gitleaks rules). Used to refuse committed files that break

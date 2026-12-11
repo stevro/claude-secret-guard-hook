@@ -645,7 +645,7 @@ def stash_patch_shown(cmd, cwd):
     if inline:  # `git -c stash.showPatch=...` overrides the repository config
         return inline[-1].lower() in ("true", "yes", "on", "1")
     try:
-        return subprocess.run(["git", "-C", cwd, "config", "--get", "stash.showPatch"], capture_output=True,
+        return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", cwd, "config", "--get", "stash.showPatch"], capture_output=True,
                               text=True, timeout=3).stdout.strip().lower() in ("true", "yes", "on", "1")
     except Exception:
         return True
