@@ -234,7 +234,8 @@ def cli_secret(segs, raw):
 # kubectl output formats that show secret data (names / wide / describe do not)
 _K8S_OUT = r"(?=[^;&|]*(?:\s-o\s*=?\s*|--output[=\s]\s*)(?:ya?ml|json|jsonpath|go-template|template|custom-columns))"
 # CLIs that print secrets directly. Piping one straight into `envctl set ... --stdin` prints nothing, so it stays allowed.
-_NOT_ENVCTL = r"(?![^;&|]*\|\s*(?:\S*/)?envctl\s+set\b[^;&|]*--stdin)"
+# no redirect or newline before the pipe: `cmd > f | envctl ...` / `cmd >&2 | ...` would still show the value
+_NOT_ENVCTL = r"(?![^;&|<>\n]*\|\s*(?:\S*/)?envctl\s+set\b[^;&|<>\n]*\s--stdin\b)"
 CLI_PRINTS = [
     (r"\bkubectl\b(?=[^;&|]*\bget\b)(?=[^;&|]*\bsecrets?\b)" + _K8S_OUT, "kubectl prints secret values (base64) in this output format"),
     (r"\bkubectl\b[^;&|]*\bconfig\s+view\b[^;&|]*--(?:raw|flatten)\b", "kubectl config view --raw/--flatten prints client keys and tokens"),

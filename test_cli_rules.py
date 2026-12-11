@@ -49,6 +49,9 @@ DENY = [
     # inside a pipeline / after another command
     "cd infra && terraform output -json | jq .", "echo hi; gh auth token",
     "op read op://vault/db/password | cat", "op read op://vault/db/password | envctl set .env DB_PASSWORD",
+    # output leaves the pipe before envctl (redirect / newline): still shown or written to a readable file
+    "gh auth token >/dev/stderr | envctl set .env T --stdin", "gh auth token > /tmp/t | envctl set .env T --stdin",
+    "gh auth token\necho hi | envctl set .env T --stdin",
 ]
 ALLOW = [
     "op read op://vault/db/password | envctl set .env DB_PASSWORD --stdin",
