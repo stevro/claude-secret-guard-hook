@@ -52,6 +52,8 @@ DENY = [
     # output leaves the pipe before envctl (redirect / newline): still shown or written to a readable file
     "gh auth token >/dev/stderr | envctl set .env T --stdin", "gh auth token > /tmp/t | envctl set .env T --stdin",
     "gh auth token\necho hi | envctl set .env T --stdin",
+    "gh auth token # | envctl set .env T --stdin", ">/tmp/t gh auth token | envctl set .env T --stdin",
+    "gh auth token | envctl set .env T", "gh auth token | tee /dev/stderr | envctl set .env T --stdin",
 ]
 ALLOW = [
     "op read op://vault/db/password | envctl set .env DB_PASSWORD --stdin",

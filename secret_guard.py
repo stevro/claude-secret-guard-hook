@@ -234,8 +234,6 @@ def cli_secret(segs, raw):
 # kubectl output formats that show secret data (names / wide / describe do not)
 _K8S_OUT = r"(?=[^;&|]*(?:\s-o\s*=?\s*|--output[=\s]\s*)(?:ya?ml|json|jsonpath|go-template|template|custom-columns))"
 # CLIs that print secrets directly. Piping one straight into `envctl set ... --stdin` prints nothing, so it stays allowed.
-# no redirect or newline before the pipe: `cmd > f | envctl ...` / `cmd >&2 | ...` would still show the value
-_NOT_ENVCTL = r"(?![^;&|<>\n]*\|\s*(?:\S*/)?envctl\s+set\b[^;&|<>\n]*\s--stdin\b)"
 CLI_PRINTS = [
     (r"\bkubectl\b(?=[^;&|]*\bget\b)(?=[^;&|]*\bsecrets?\b)" + _K8S_OUT, "kubectl prints secret values (base64) in this output format"),
     (r"\bkubectl\b[^;&|]*\bconfig\s+view\b[^;&|]*--(?:raw|flatten)\b", "kubectl config view --raw/--flatten prints client keys and tokens"),
@@ -258,7 +256,7 @@ CLI_PRINTS = [
     (r"\bjq\b[^;&|]*(?:\$ENV\b|[\s(\[]env(?=\s|$|\)|\]|\.[A-Z_]))", "jq can print the environment"),
     (r"\bgit\b[^;&|]*\bcredential\s+fill\b", "git credential fill prints stored credentials"),
 ]
-CLI_PRINTS = [(_NOT_ENVCTL + p, r) for p, r in CLI_PRINTS]
+CLI_PRINT_RULES = [(re.compile(p), r) for p, r in CLI_PRINTS]
 BASH_RULES = [
     (r"/proc/[^\s/]+/environ", "process environment is protected"),
     (r"(?i)(?:\becho|\bprintf)\b[^|;&]*\$\{?(?!(?:OLD)?PWD\b)" + SECRETISH, "printing secret-looking variables is not allowed"),
@@ -274,7 +272,6 @@ BASH_RULES = [
     (r"\b(?:debug:config|config:debug)\b", "debug:config prints resolved configuration incl. credentials"),
     (r"\bdebug:dotenv\b", "debug:dotenv prints .env values"),
     (r"\bsecrets:(?:reveal|decrypt-to-local)\b|\bsecrets:list\b[^;&|]*--reveal", "revealing vault secrets is not allowed"),
-    *CLI_PRINTS,
     # guard tampering
     (re.escape(DAH), "disabling hooks is not allowed"),
 ]
@@ -411,6 +408,20 @@ def is_envctl_call(tokens, raw):
     if any(t in OPS or t in ("<", ">", ">>", "<<", "<<<") or set(t) <= set(";&|()<>") for t in tokens):
         return False
     return "$(" not in raw and "`" not in raw
+
+
+def strict_envctl_pipe(raw):
+    """The whole command is exactly `<producer> | envctl set FILE KEY --stdin`: piping a secret-printing CLI
+    straight into envctl shows nothing. No comment, newline, redirect or substitution anywhere, since any of
+    them can send the producer's output somewhere visible (`cmd # | envctl ...`, `>f cmd | envctl ...`)."""
+    if "#" in raw or "\n" in raw:
+        return False
+    try:
+        segs = list(segments(tokenize(raw)))
+    except ValueError:
+        return False
+    last = segs[-1] if segs else []
+    return (is_stdin_pipe_to_envctl(segs, raw) and last[1:2] == ["set"] and "--stdin" in last)
 
 
 def is_stdin_pipe_to_envctl(segs, raw):
@@ -561,6 +572,9 @@ def bash_violation(raw, cwd, depth=0):
 
     for rx, reason in BASH_RULES:
         if rx.search(cmd):
+            return f"{reason}. {HELP}"
+    for rx, reason in CLI_PRINT_RULES:
+        if rx.search(cmd) and not strict_envctl_pipe(raw):
             return f"{reason}. {HELP}"
 
     try:
