@@ -265,12 +265,28 @@ def is_secret(path: str) -> bool:
 
 
 def dirty_tracked_protected(cwd: str):
-    """Committed protected files that currently have local changes (shown by git diff/grep)."""
+    """Committed protected files that currently have local changes, staged or not (shown by git diff/grep).
+    Raw bytes are compared with --no-filters instead of `git status`, which would run repo-configured clean
+    filters; skip-worktree / git-crypt files count as changed for the same reason as in tracked_clean."""
     try:
-        out = _git(["status", "--porcelain", "-z", "--untracked-files=no"], cwd).stdout
+        top = _git(["rev-parse", "--show-toplevel"], cwd).stdout.strip()
+        out = _git(["ls-files", "-s", "-z"], top).stdout if top else ""
     except Exception:
         return []
-    return [e[3:] for e in out.split("\0") if len(e) > 3 and is_protected(e[3:])]
+    dirty = []
+    for e in out.split("\0"):
+        meta, _, path = e.partition("\t")
+        if not path or not is_protected(path):
+            continue
+        full = os.path.join(top, path)
+        try:
+            work = _git(["hash-object", "--no-filters", "--", full], top).stdout.strip() if os.path.isfile(full) else ""
+            head = _git(["rev-parse", "-q", "--verify", f"HEAD:{path}"], top).stdout.strip()
+        except Exception:
+            work, head = "", None
+        if work != meta.split()[1] or head != meta.split()[1]:
+            dirty.append(path)
+    return dirty
 
 
 def stash_protected(cwd: str):
