@@ -26,8 +26,9 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from common import (CANONICAL_NAMES, KNOWN_TOKENS, committed_has_secret,  # noqa: E402
-                    dirty_tracked_protected, find_protected, is_config_file, is_protected, is_secret, is_strict,
-                    load_config, mention_forms, mentioned_protected, tracked_clean, trusted_code)
+                    dirty_tracked_protected, find_protected, is_config_file, is_protected, is_secret, is_secret_path,
+                    is_strict, load_config, mention_forms, mentioned_protected, resolves_to_secret,
+                    tracked_clean, trusted_code)
 
 HELP = ("Use `envctl` instead: envctl ls | keys FILE | has FILE KEY | "
         "set FILE KEY VALUE|--generate|--stdin|--from-env VAR | copy SRC KEY DST | unset FILE KEY. "
@@ -70,7 +71,7 @@ def check_file_tool(tool, ti, cwd):
     path = ti.get("file_path") or ti.get("notebook_path") or ""
     if path and not os.path.isabs(path):
         path = os.path.join(cwd, path)
-    if is_secret(path) and not (tool == "Write" and not os.path.lexists(path)):
+    if is_secret_path(path) and not (tool == "Write" and not os.path.lexists(path)):
         # Creating a protected file that doesn't exist yet reveals nothing: allowed.
         # Overwriting an existing one (or Read/Edit) stays denied.
         verb = "read" if tool == "Read" else "modify"
@@ -104,14 +105,14 @@ def check_grep(ti, cwd):
     path = ti.get("path") or cwd
     if not os.path.isabs(path):
         path = os.path.join(cwd, path)
-    if is_secret(path):
+    if is_secret_path(path):
         deny(f"{os.path.basename(path)} is a protected secrets file; searching it would reveal values. {HELP}")
     if not os.path.isdir(path):
         allow()
     gtype = (ti.get("type") or "").lower()
     if gtype and gtype not in GREP_TYPES:
         allow()  # protected files never belong to other rg types
-    candidates = list(find_protected(path))
+    candidates = list(find_protected(path, grep=True))
     if gtype:
         candidates = [c for c in candidates if c.endswith(GREP_TYPES[gtype])]
     glob = ti.get("glob")
@@ -230,6 +231,32 @@ def cli_secret(segs, raw):
 
 # ------------------------------------------------------------------ Bash
 
+# kubectl output formats that show secret data (names / wide / describe do not)
+_K8S_OUT = r"(?=[^;&|]*(?:\s-o\s*=?\s*|--output[=\s]\s*)(?:ya?ml|json|jsonpath|go-template|template|custom-columns))"
+# CLIs that print secrets directly. Piping one straight into `envctl set ... --stdin` prints nothing, so it stays allowed.
+CLI_PRINTS = [
+    (r"\bkubectl\b(?=[^;&|]*\bget\b)(?=[^;&|]*\bsecrets?\b)" + _K8S_OUT, "kubectl prints secret values (base64) in this output format"),
+    (r"\bkubectl\b[^;&|]*\bconfig\s+view\b[^;&|]*--(?:raw|flatten)\b", "kubectl config view --raw/--flatten prints client keys and tokens"),
+    (r"\b(?:terraform|tofu|terragrunt)\b[^;&|]*\b(?:state\s+pull|show\b[^;&|]*\s-json|output\b[^;&|]*\s-(?:json|raw))\b",
+     "this prints terraform state / sensitive outputs in clear"),
+    (r"\bgh\s+auth\s+(?:token\b|status\b[^;&|]*(?:--show-token|\s-t\b))", "this prints the GitHub token"),
+    (r"\baws\b[^;&|]*\b(?:configure\s+export-credentials|sts\s+(?:get-session-token|get-federation-token|assume-role\S*)"
+     r"|secretsmanager\s+(?:batch-)?get-secret-value|ecr(?:-public)?\s+get-login-password)\b", "this prints AWS credentials / secrets"),
+    (r"\baws\b[^;&|]*\bssm\s+get-parameters?(?:-by-path)?\b[^;&|]*--with-decryption\b", "this prints decrypted SSM parameters"),
+    (r"\baws\b[^;&|]*\bconfigure\s+get\s+(?:-\S+\s+\S+\s+)*\S*(?i:secret|token|session)", "this prints an AWS secret / token"),
+    (r"\bgcloud\b[^;&|]*\b(?:auth\s+(?:application-default\s+)?print-\w+-token|secrets\s+versions\s+access)\b",
+     "this prints a Google Cloud token / secret"),
+    (r"\baz\b[^;&|]*\b(?:account\s+get-access-token|keyvault\s+secret\s+(?:show|download))\b", "this prints an Azure token / secret"),
+    (r"\bvault\s+(?:-\S+\s+)*(?:kv\s+get|read|print\s+token)\b", "this prints Vault secrets / tokens"),
+    (r"\bsops\b[^;&|]*(?:\s-d\b|--decrypt\b|\sdecrypt\b|\sexec-(?:env|file)\b)", "sops decrypt prints the secrets"),
+    (r"(?<![\w./-])op\s+read\b", "op read prints the secret"),
+    (r"\bartisan\s+config:show\b|\bdiffsettings\b|\bcredentials:show\b", "this prints framework configuration / credentials"),
+    (r"(?<![\w./-])ps[ \t]+(?:[a-zA-Z]+[ \t]+)*?[a-zA-Z]*e[a-zA-Z]*(?=\s|$|[;&|)])", "`ps e` shows every process's environment"),
+    (r"\bsystemctl\b[^;&|]*\bshow-environment\b", "this prints the service manager's environment"),
+    (r"\bjq\b[^;&|]*(?:\$ENV\b|[\s(\[]env(?=\s|$|\)|\]|\.[A-Z_]))", "jq can print the environment"),
+    (r"\bgit\b[^;&|]*\bcredential\s+fill\b", "git credential fill prints stored credentials"),
+]
+CLI_PRINT_RULES = [(re.compile(p), r) for p, r in CLI_PRINTS]
 BASH_RULES = [
     (r"/proc/[^\s/]+/environ", "process environment is protected"),
     (r"(?i)(?:\becho|\bprintf)\b[^|;&]*\$\{?(?!(?:OLD)?PWD\b)" + SECRETISH, "printing secret-looking variables is not allowed"),
@@ -250,7 +277,7 @@ BASH_RULES = [
 ]
 # Reading the environment from code (inline -c/-r/-e code and scanned script files).
 ENV_READ = (r"\bgetenv\s*\(|\$_ENV\b|\$_SERVER\b|\bos\.environ\b|\bos\.getenv\b|\bprocess\.env\b|\bSystem\.getenv\b"
-            r"|\bENV\[|(?<![\w$])ENV\.(?:to_h|to_a|each|keys|inspect|fetch)\b|%ENV\b|\$ENV\{|\bDeno\.env\b|\bBun\.env\b|\bimport\.meta\.env\b|\bdotenv_values\s*\(")
+            r"|\bENV\[|(?<![\w$])ENV\.(?:to_h|to_a|each|keys|inspect|fetch)\b|%ENV\b|\$ENV\{|\bDeno\.env\b|\bBun\.env\b|\bimport\.meta\.env\b|\bdotenv_values\s*\(|\bENVIRON\b")
 BASH_RULES.append((ENV_READ, "reading environment variables in inline code is not allowed"))
 BASH_RULES = [(re.compile(p), r) for p, r in BASH_RULES]
 ENV_READ_RE = re.compile(ENV_READ)
@@ -383,6 +410,20 @@ def is_envctl_call(tokens, raw):
     return "$(" not in raw and "`" not in raw
 
 
+def strict_envctl_pipe(raw):
+    """The whole command is exactly `<producer> | envctl set FILE KEY --stdin`: piping a secret-printing CLI
+    straight into envctl shows nothing. No comment, newline, redirect or substitution anywhere, since any of
+    them can send the producer's output somewhere visible (`cmd # | envctl ...`, `>f cmd | envctl ...`)."""
+    if "#" in raw or "\n" in raw:
+        return False
+    try:
+        segs = list(segments(tokenize(raw)))
+    except ValueError:
+        return False
+    last = segs[-1] if segs else []
+    return (is_stdin_pipe_to_envctl(segs, raw) and last[1:2] == ["set"] and "--stdin" in last)
+
+
 def is_stdin_pipe_to_envctl(segs, raw):
     """`<producer> | envctl set FILE KEY --stdin` where the producer doesn't touch protected files."""
     if len(segs) != 2 or "$(" in raw or "`" in raw:
@@ -418,6 +459,12 @@ def word_is_secret(word, prog, cwd, local):
         if os.path.lexists(full) and is_protected(full) and not tracked_clean(full):
             return True
     return False
+
+
+def word_links_secret(word, cwd):
+    """A word naming an innocuous-looking path that resolves (symlink) to a secret file."""
+    w = _strip_opt(normalize(word).lstrip("<>"))
+    return bool(w) and not w.startswith("-") and resolves_to_secret(os.path.join(cwd, os.path.expanduser(w)))
 
 
 CREATE_PROGS = {"cp", "install"}  # last argument is the destination
@@ -526,6 +573,9 @@ def bash_violation(raw, cwd, depth=0):
     for rx, reason in BASH_RULES:
         if rx.search(cmd):
             return f"{reason}. {HELP}"
+    for rx, reason in CLI_PRINT_RULES:
+        if rx.search(cmd) and not strict_envctl_pipe(raw):
+            return f"{reason}. {HELP}"
 
     try:
         tokens = tokenize(raw)
@@ -571,6 +621,9 @@ def bash_violation(raw, cwd, depth=0):
         if secret_words:
             names = sorted({n for w in secret_words for n in mentioned_protected(normalize(w), cwd)})
             return f"command touches protected secrets file(s): {', '.join(names)}. {HELP}"
+        linked = [w for w in words if local and word_links_secret(w, cwd)]
+        if linked:
+            return f"{linked[0]} is a symlink to a protected secrets file. {HELP}"
         globbed = [t for t in words if glob_hits_protected(t, cwd, local)]
         if globbed:
             return (f"the glob {globbed[0]!r} could expand to a protected secrets file (e.g. .env, parameters.yml, "
@@ -652,7 +705,8 @@ def check_generic(tool, ti, cwd):
         if p.startswith("file://"):
             p = p[7:]
         full = os.path.join(cwd, os.path.expanduser(p))
-        if is_protected(full) and (os.path.lexists(full) or is_strict(full)) and not tracked_clean(full):
+        if (is_protected(full) and (os.path.lexists(full) or is_strict(full)) and not tracked_clean(full)
+                or resolves_to_secret(full)):
             deny(f"{tool} would access the protected secrets file {os.path.basename(full)}. {HELP}")
         if writes and is_guard_file(full):
             deny(f"{tool}: {GUARD_MSG}")

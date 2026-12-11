@@ -11,6 +11,7 @@ agent inspect and change those files **without ever seeing the values**.
 | `Read` / `Edit` / `Grep` / `cat` / `grep` / `source` on a protected file | denied |
 | Dumping the environment (`env`, `printenv`, `docker inspect`, `compose config`, `debug:dotenv`, ...) | denied |
 | Inline code that reads env vars or protected files (`python -c`, `php -r`, `node -e`, `ruby -e`, heredocs) | denied |
+| Commands that print secrets (`kubectl get secret -o yaml`, `terraform state pull` / `output -json`, `gh auth token`, `aws` / `gcloud` / `az` token and secret getters, `vault`, `sops -d`, `ps e`, ...) | denied |
 | Running a script the agent wrote (`python x.py`, `php x.php`, `node x.js`, `bash x.sh`, `./x.sh`) | the script is scanned first; denied if it reads env vars or protected files |
 | Literal credentials on the command line (`mysql -pX`, `curl -H "Authorization: Bearer X"`, `https://u:X@host`, `PGPASSWORD=X`, `--token=X`, known token formats, `envctl set F DB_PASSWORD X`) | denied, so use `--generate` / `--stdin` / `--from-env` or a credentials file |
 | Using a key without printing it (`ssh -i KEY`, `curl --cert C --key K`, `ssh-add KEY`, `openssl x509 -in CERT`) | allowed |
@@ -24,15 +25,19 @@ agent inspect and change those files **without ever seeing the values**.
 ### Protected files
 
 * **Env / parameters** (denied in shell commands even if the file doesn't exist locally, since it
-  may exist in a container): `.env`, `.env.*`, `*.env`, `parameters*.yml`, Symfony vault keys and
-  compiled containers.
+  may exist in a container): `.env`, `.env.*`, `.envrc` (direnv), `*.env`, `parameters*.yml`,
+  Symfony vault keys and compiled containers.
 * **Credential files** (denied when the file exists): `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`,
   `*.keystore`, `*.keytab`, `*.ppk`, `*.p8`, `id_rsa` / `id_ed25519` / ..., `credentials.json`,
   `*-credentials.json`, `client_secret*.json`, `service-account*.json`, `*-key.json`,
   `secrets.json`, Composer `auth.json`, `.npmrc`, `.pypirc`, `.netrc`, `.pgpass`, `.my.cnf`,
-  `.git-credentials`, `.htpasswd`, `.vault-token`, `secrets.yml`.
+  `.git-credentials`, `.htpasswd`, `.vault-token`, `secrets.yml`, `secrets.*.yml` / `secrets-*.yml`
+  (and `.yaml`), Terraform / OpenTofu `*.tfstate`, `*.tfstate.backup`, `*.tfvars`, `*.tfvars.json`,
+  `credentials.tfrc.json`, `.terraformrc`, `.mcp.json`, `kubeconfig`, `*.kubeconfig`.
 * **Paths**: `~/.ssh/id_*`, `~/.aws/credentials`, `~/.kube/config`, `~/.docker/config.json`,
-  gcloud credentials, `~/.config/gh/hosts.yml`, `/proc/*/environ`.
+  gcloud credentials, `~/.config/gh/hosts.yml`, `~/.claude.json`, `~/.aws/sso/cache/*`,
+  `~/.aws/cli/cache/*`, `~/.azure/*`, `~/.terraform.d/credentials.tfrc.json`, `/proc/*/environ`.
+* **Symlinks** are resolved: a link such as `notes.txt -> .env` is judged by its target.
 
 ### Custom patterns
 
