@@ -359,6 +359,22 @@ def main():
             B("bash -c set", "deny"), B("bash <<'EOF'\nprintenv\nEOF", "deny"),
             B("python3 -m pytest -q", "allow"), B("php bin/console cache:clear", "allow"),
         ]
+        print("== hook: multi-line commands (each line is checked on its own)")
+        cases += [
+            B("ls\ncat .env", "deny"), B("ls -la\nprintenv", "deny"), B("cd sub\nenv", "deny"), B("ls\n\nset", "deny"),
+            B("envctl has .env K\ncat .env", "deny"), B("envctl has .env K\n\ncat .env", "deny"),
+            B("ls \\\n  -la\ncat \\\n  .env", "deny"), B("# don't worry\nprintenv", "deny"),
+            B("cat > notes.txt <<'EOF'\nhello\nEOF\ncat .env", "deny"), B("cat <<EOF\nhi\nEOF\nprintenv", "deny"),
+            B("if true\nthen printenv\nfi", "deny"), B("sh -c 'ls\nprintenv'", "deny"),
+            B("ssh host <<'EOF'\nls\nprintenv\nEOF", "deny"),
+            B("python3 - <<'EOF'\nfile = open('.env')\nEOF", "deny"),
+            B("ls -la\ngit status\necho done", "allow"), B("ls .env\ntest -f .env && echo present", "allow"),
+            B("envctl has .env K\nenvctl keys .env", "allow"),
+            B("cat > notes.txt <<'EOF'\nprintenv\nset\nenv\nEOF", "allow"),       # data, not commands
+            B("git commit -m 'fix parser\n\nenv\nset'", "allow"),
+            B("docker compose exec -T db psql <<'EOF'\nset\nEOF", "allow"),
+            B("case $1 in\n  *) echo x ;;\nesac\nls", "allow"),
+        ]
         print("== hook: MCP and other tools")
         cases += [
             ("mcp__filesystem__read_file", {"path": E}, "deny"),

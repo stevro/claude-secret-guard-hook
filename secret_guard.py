@@ -287,10 +287,34 @@ def normalize(cmd):
     return re.sub(r"""['"\\]""", "", cmd)
 
 
-def tokenize(cmd, script=False):
-    """script=True: newlines separate commands (they come out as operator tokens)."""
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>" + ("\n" if script else ""))
-    if script:
+HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*\\?(['\"]?)([\w.-]+)\1")
+
+
+def shell_text(src):
+    """Shell code with one command line per line: continuation lines are joined, and a heredoc body that is
+    plain data (not fed to a shell) is folded into the line of the command that reads it."""
+    lines = re.sub(r"\\\n", " ", src.strip()).split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if not any(os.path.basename(w) in SHELLS | {"ssh"} for w in re.split(r"[\s;&|()]+", line)):
+            for m in list(HEREDOC.finditer(line)):
+                end = next((k for k in range(i, len(lines)) if lines[k].strip() == m.group(2)), None)
+                if end is None:
+                    break
+                line += " " + " ".join(lines[i:end])
+                i = end + 1
+        out.append(line)
+    return "\n".join(out)
+
+
+def tokenize(cmd, newlines=True):
+    """newlines=True: cmd is shell code, so newlines separate commands (they come out as operator tokens)."""
+    if newlines:
+        cmd = shell_text(cmd)
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>" + ("\n" if newlines else ""))
+    if newlines:
         lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
@@ -298,8 +322,8 @@ def tokenize(cmd, script=False):
 
 
 def script_source(src):
-    """Shell script text without full-line comments (incl. the shebang), continuation lines joined."""
-    return re.sub(r"\\\n", " ", re.sub(r"(?m)^[ \t]*#.*$", "", src)).strip()
+    """Shell script text without full-line comments (incl. the shebang)."""
+    return re.sub(r"(?m)^[ \t]*#.*$", "", src).strip()
 
 
 def is_op(t):
@@ -367,6 +391,14 @@ def segments(tokens):
         yield seg
 
 
+def commands(tokens):
+    """The simple commands in tokens, without case labels and leading keywords (`then printenv` -> `printenv`)."""
+    for seg in segments(drop_case_labels(tokens)):
+        while len(seg) > 1 and seg[0] in KEYWORDS:
+            del seg[0]
+        yield seg
+
+
 def program_of(seg):
     i = 0
     while i < len(seg) and (seg[i] in PREFIXES or re.match(r"^\w+=", seg[i])):
@@ -407,10 +439,12 @@ def env_dump(seg, depth=0):
     # nested command strings: sh -c '...', docker exec c sh -c '...'
     # for a shell, plain words are code only after -c or when fed by <<; otherwise they are script arguments
     shell_code = prog in SHELLS and any(re.match(r"^-[a-zA-Z]*c", a) or a.startswith("<<") for a in args)
+    # newlines separate commands only in text meant for a shell (not in a commit message, python -c ...)
+    runs_shell = prog in EXECERS or any(os.path.basename(t) in SHELLS for t in seg)
     for a in args:
-        if " " in a or shell_code:
+        if " " in a or shell_code or (runs_shell and "\n" in a):
             try:
-                inner = list(segments(tokenize(a)))
+                inner = list(commands(tokenize(a, newlines=runs_shell)))
             except ValueError:
                 continue
             if any(env_dump(s, depth + 1) for s in inner if s != seg):
@@ -444,6 +478,12 @@ def is_envctl_call(tokens, raw):
     if any(t in OPS or t in ("<", ">", ">>", "<<", "<<<") or set(t) <= set(";&|()<>\n") for t in tokens):
         return False
     return "$(" not in raw and "`" not in raw
+
+
+def is_envctl_segment(seg):
+    """One plain envctl call among other commands (each of which is checked on its own)."""
+    prog, idx = program_of(seg)
+    return prog == "envctl" and idx == 0 and not any(re.search(r"^[<>]|\$\(|`", t) for t in seg)
 
 
 def is_stdin_pipe_to_envctl(segs, raw):
@@ -561,7 +601,7 @@ def script_violation(path, cwd, depth):
         return None
     name = os.path.basename(path)
     if src.startswith("#!") and re.match(r"#!\S*(?:/env\s+)?(?:\S*/)?(?:ba|z|da)?sh\b", src) or name.endswith(".sh"):
-        r = bash_violation(script_source(src), os.path.dirname(path), depth + 1, is_script=True)
+        r = bash_violation(script_source(src), os.path.dirname(path), depth + 1)
         return f"script {name}: {r}" if r else None
     if ENV_READ_RE.search(src):
         return f"script {name} reads environment variables (which hold secrets from .env / env_file)"
@@ -579,7 +619,7 @@ def script_violation(path, cwd, depth):
     return None
 
 
-def bash_violation(raw, cwd, depth=0, is_script=False):
+def bash_violation(raw, cwd, depth=0):
     """Reason the shell command (or the text of a shell script) must be denied, or None."""
     if depth > 2:
         return None
@@ -590,10 +630,13 @@ def bash_violation(raw, cwd, depth=0, is_script=False):
         if rx.search(cmd):
             return f"{reason}. {HELP}"
 
-    try:
-        tokens = tokenize(raw, is_script)
-    except ValueError:
-        tokens = None
+    tokens = None
+    for text in (raw, script_source(raw)):  # an apostrophe in a comment line can make raw unparseable
+        try:
+            tokens = tokenize(text)
+            break
+        except ValueError:
+            pass
 
     if tokens is None:
         # Unparseable: be conservative
@@ -603,11 +646,7 @@ def bash_violation(raw, cwd, depth=0, is_script=False):
             return f"the command contains what looks like a real token / private key. {CLI_HELP}"
         return None
 
-    segs = list(segments(drop_case_labels(tokens)))
-    if is_script:  # `then printenv` -> `printenv`
-        for seg in segs:
-            while len(seg) > 1 and seg[0] in KEYWORDS:
-                del seg[0]
+    segs = list(commands(tokens))
     r = cli_secret(segs, raw)
     if r:
         return f"{r}. {CLI_HELP}"
@@ -619,6 +658,8 @@ def bash_violation(raw, cwd, depth=0, is_script=False):
 
     local = not NONLOCAL.search(cmd)
     for seg in segs:
+        if is_envctl_segment(seg):
+            continue
         if env_dump(seg):
             return f"this prints environment variables (which hold secrets from .env / env_file). {HELP}"
         prog, idx = program_of(seg)
