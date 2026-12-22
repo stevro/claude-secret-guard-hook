@@ -260,6 +260,7 @@ NAME_ONLY = {"ls", "find", "stat", "du", "tree", "test", "[", "[[", "file", "rea
 PREFIXES = {"sudo", "command", "nice", "time", "nohup", "builtin", "exec"}
 OPS = {"|", "||", "&&", ";", "&", "\n", "|&", ";;", "(", ")"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ash"}
+KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "{", "!"}  # a command follows
 EXECERS = {"docker", "docker-compose", "podman", "kubectl", "ssh"}
 WRITE_HINTS = re.compile(
     r"(?:>|\bsed\s+-i|(?:^|[\s;&|(])(?:cp|mv|rm|ln|tee|chmod|chown|truncate|install|perl|jq|python\d?(?:\.\d+)?)(?=\s|$))")
@@ -286,17 +287,77 @@ def normalize(cmd):
     return re.sub(r"""['"\\]""", "", cmd)
 
 
-def tokenize(cmd):
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>")
+def tokenize(cmd, script=False):
+    """script=True: newlines separate commands (they come out as operator tokens)."""
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>" + ("\n" if script else ""))
+    if script:
+        lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
     return list(lex)
 
 
+def script_source(src):
+    """Shell script text without full-line comments (incl. the shebang), continuation lines joined."""
+    return re.sub(r"\\\n", " ", re.sub(r"(?m)^[ \t]*#.*$", "", src)).strip()
+
+
+def is_op(t):
+    return t in OPS or bool(t and set(t) <= set(";&|()\n"))
+
+
+def _case_label_end(tokens, i):
+    """Index of the `)` that ends the case label starting at i, or None if it isn't a plain label."""
+    j = i
+    while j < len(tokens) and not tokens[j].strip("\n"):
+        j += 1
+    if j < len(tokens) and tokens[j].strip("\n") == "(":
+        j += 1
+    if j < len(tokens) and tokens[j] == "esac":
+        return None
+    for k in range(j, len(tokens)):
+        t = tokens[k]
+        if is_op(t):
+            if t.startswith(")"):
+                return k
+            if t.strip("\n") not in ("", "|"):
+                return None
+        elif re.search(r"[<>`]|\$\(", t):
+            return None  # may run or read something: keep it visible to the checks
+    return None
+
+
+def drop_case_labels(tokens):
+    """Remove the patterns of `case W in PATTERN) ...`: they are matched against W, never expanded to files."""
+    out, i, depth = [], 0, 0
+    while i < len(tokens):
+        t = tokens[i]
+        start = not out or is_op(out[-1]) or out[-1] in KEYWORDS
+        if t == "case" and start and tokens[i + 2:i + 3] == ["in"]:
+            out += tokens[i:i + 3]
+            i += 3
+            depth += 1
+            label = True
+        else:
+            if depth and t == "esac" and start:
+                depth -= 1
+            label = depth > 0 and is_op(t) and (";;" in t or ";&" in t)
+            out.append(t)
+            i += 1
+        while label:
+            end = _case_label_end(tokens, i)
+            if end is None:
+                break
+            out.append(";")
+            i = end + 1
+            label = ";;" in tokens[end]  # empty body: `x);;`
+    return out
+
+
 def segments(tokens):
     seg = []
     for t in tokens:
-        if t in OPS or (t and set(t) <= set(";&|()")):
+        if is_op(t):
             if seg:
                 yield seg
             seg = []
@@ -344,8 +405,10 @@ def env_dump(seg, depth=0):
             if _env_without_command(args[k + 1:]):
                 return True
     # nested command strings: sh -c '...', docker exec c sh -c '...'
+    # for a shell, plain words are code only after -c or when fed by <<; otherwise they are script arguments
+    shell_code = prog in SHELLS and any(re.match(r"^-[a-zA-Z]*c", a) or a.startswith("<<") for a in args)
     for a in args:
-        if " " in a or prog in SHELLS:
+        if " " in a or shell_code:
             try:
                 inner = list(segments(tokenize(a)))
             except ValueError:
@@ -378,7 +441,7 @@ def is_envctl_call(tokens, raw):
     prog, idx = program_of(tokens)
     if prog != "envctl" or idx != 0:
         return False
-    if any(t in OPS or t in ("<", ">", ">>", "<<", "<<<") or set(t) <= set(";&|()<>") for t in tokens):
+    if any(t in OPS or t in ("<", ">", ">>", "<<", "<<<") or set(t) <= set(";&|()<>\n") for t in tokens):
         return False
     return "$(" not in raw and "`" not in raw
 
@@ -498,7 +561,7 @@ def script_violation(path, cwd, depth):
         return None
     name = os.path.basename(path)
     if src.startswith("#!") and re.match(r"#!\S*(?:/env\s+)?(?:\S*/)?(?:ba|z|da)?sh\b", src) or name.endswith(".sh"):
-        r = bash_violation(src, os.path.dirname(path), depth + 1)
+        r = bash_violation(script_source(src), os.path.dirname(path), depth + 1, is_script=True)
         return f"script {name}: {r}" if r else None
     if ENV_READ_RE.search(src):
         return f"script {name} reads environment variables (which hold secrets from .env / env_file)"
@@ -516,8 +579,8 @@ def script_violation(path, cwd, depth):
     return None
 
 
-def bash_violation(raw, cwd, depth=0):
-    """Reason the shell command must be denied, or None."""
+def bash_violation(raw, cwd, depth=0, is_script=False):
+    """Reason the shell command (or the text of a shell script) must be denied, or None."""
     if depth > 2:
         return None
     raw = raw or ""
@@ -528,7 +591,7 @@ def bash_violation(raw, cwd, depth=0):
             return f"{reason}. {HELP}"
 
     try:
-        tokens = tokenize(raw)
+        tokens = tokenize(raw, is_script)
     except ValueError:
         tokens = None
 
@@ -540,7 +603,11 @@ def bash_violation(raw, cwd, depth=0):
             return f"the command contains what looks like a real token / private key. {CLI_HELP}"
         return None
 
-    segs = list(segments(tokens))
+    segs = list(segments(drop_case_labels(tokens)))
+    if is_script:  # `then printenv` -> `printenv`
+        for seg in segs:
+            while len(seg) > 1 and seg[0] in KEYWORDS:
+                del seg[0]
     r = cli_secret(segs, raw)
     if r:
         return f"{r}. {CLI_HELP}"

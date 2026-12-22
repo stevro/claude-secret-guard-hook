@@ -96,7 +96,17 @@ def main():
                         ("dotenv.js", "require('dotenv').config(); console.log(process.env)\n"),
                         ("ok.js", "console.log(1)\n"),
                         ("leak.sh", "#!/bin/bash\ncat .env\n"),
-                        ("ok.sh", "#!/bin/bash\necho hi\n")]:
+                        ("ok.sh", "#!/bin/bash\necho hi\n"),
+                        # shebang + `set -e` is not an env dump; `*)` is not a glob
+                        ("ok_set.sh", "#!/bin/bash\n# don't print anything\nset -euo pipefail\necho hi\n"),
+                        ("ok_case.sh", "#!/bin/bash\nset -e\ncase \"$1\" in\n  a|b*) echo a ;;\n  *) echo x ;;\nesac\n"),
+                        # ... but real leaks of the same shape are still caught
+                        ("leak_set.sh", "#!/bin/bash\nset -e\nprintenv\n"),
+                        ("leak_bareset.sh", "#!/bin/bash\necho hi\nset\n"),
+                        ("leak_then.sh", "#!/bin/bash\nif true\nthen env\nfi\n"),
+                        ("leak_cont.sh", "#!/bin/bash\nset -e\ncat \\\n  .env\n"),
+                        ("leak_case.sh", "#!/bin/bash\ncase \"$1\" in\n  a) cat .env ;;\n  *) echo x ;;\nesac\n"),
+                        ("leak_caseglob.sh", "#!/bin/bash\ncase \"$1\" in\n  *) cat * ;;\nesac\n")]:
             open(f"{d}/{f}", "w").write(body)
         os.chmod(f"{d}/leak.sh", 0o755)
         os.chmod(f"{d}/ok.sh", 0o755)
@@ -343,6 +353,10 @@ def main():
             B("bash leak.sh", "deny"), B("./leak.sh", "deny"),
             B("python3 ok.py", "allow"), B("php ok.php", "allow"), B("node ok.js", "allow"),
             B("node -r dotenv/config ok.js", "allow"), B("./ok.sh", "allow"), B("bash ok.sh", "allow"),
+            B("bash ok_set.sh", "allow"), B("bash ok_case.sh", "allow"), B("bash ok.sh set", "allow"),
+            B("bash leak_set.sh", "deny"), B("bash leak_bareset.sh", "deny"), B("bash leak_then.sh", "deny"),
+            B("bash leak_cont.sh", "deny"), B("bash leak_case.sh", "deny"), B("bash leak_caseglob.sh", "deny"),
+            B("bash -c set", "deny"), B("bash <<'EOF'\nprintenv\nEOF", "deny"),
             B("python3 -m pytest -q", "allow"), B("php bin/console cache:clear", "allow"),
         ]
         print("== hook: MCP and other tools")
